@@ -9,17 +9,6 @@ SYNC_INTERVAL=300  # Sync every 5 minutes (300 seconds)
 UBUNTU_VERSIONS="bionic focal jammy noble"
 ARCHITECTURES="amd64 arm64"
 
-# 🔄 **Load environment variables**
-if [ -f /root/.env ]; then
-    echo "📥 Loading environment variables from /root/.env..."
-    set -a
-    . /root/.env
-    set +a
-else
-    echo "❌ ERROR: /root/.env file not found! Exiting..."
-    exit 1
-fi
-
 # 🔑 **Check GPG Key**
 if [ -z "$GPG_PRIVATE_KEY" ] || [ -z "$GPG_KEY_ID" ]; then
     echo "❌ ERROR: GPG_PRIVATE_KEY or GPG_KEY_ID is missing! Exiting..."
@@ -54,20 +43,48 @@ create_repo_structure() {
 # 🔄 **Fetch latest packages from GitHub**
 fetch_packages() {
     echo "📥 Fetching repos.txt from $GITHUB_REPO_LIST..."
-    LATEST_REPOS_URL=$(curl -s "https://api.github.com/repos/$GITHUB_REPO_LIST/contents/repos.txt" | grep "download_url" | cut -d '"' -f 4)
+
+    # Fetch repos.txt with error handling
+    RESPONSE=$(curl -s -w "\n%{http_code}" "https://api.github.com/repos/$GITHUB_REPO_LIST/contents/repos.txt")
+    HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+    BODY=$(echo "$RESPONSE" | sed '$d')
+
+    if [ "$HTTP_CODE" != "200" ]; then
+        echo "❌ ERROR: GitHub API returned HTTP $HTTP_CODE"
+        echo "⚠️ Skipping sync, will retry in $SYNC_INTERVAL seconds..."
+        return 1
+    fi
+
+    LATEST_REPOS_URL=$(echo "$BODY" | grep "download_url" | cut -d '"' -f 4)
 
     if [ -n "$LATEST_REPOS_URL" ]; then
-        wget -q -O "$REPOS_FILE" "$LATEST_REPOS_URL"
+        if ! wget -q -O "$REPOS_FILE" "$LATEST_REPOS_URL"; then
+            echo "❌ ERROR: Failed to download repos.txt from $LATEST_REPOS_URL"
+            return 1
+        fi
         echo "✅ repos.txt downloaded."
     else
-        echo "❌ ERROR: Failed to fetch repos.txt."
-        exit 1
+        echo "❌ ERROR: Failed to parse repos.txt download URL."
+        return 1
     fi
 
     while IFS= read -r GITHUB_REPO || [ -n "$GITHUB_REPO" ]; do
+        # Skip empty lines and comments
+        [ -z "$GITHUB_REPO" ] || [ "${GITHUB_REPO#\#}" != "$GITHUB_REPO" ] && continue
+
         echo "🔄 Processing repo: '$GITHUB_REPO'..."
 
-        LATEST_DEB_URLS=$(curl -s "https://api.github.com/repos/$GITHUB_REPO/releases" | grep "browser_download_url" | grep ".deb" | cut -d '"' -f 4)
+        # Fetch releases with error handling
+        RELEASES_RESPONSE=$(curl -s -w "\n%{http_code}" "https://api.github.com/repos/$GITHUB_REPO/releases")
+        RELEASES_HTTP_CODE=$(echo "$RELEASES_RESPONSE" | tail -n1)
+        RELEASES_BODY=$(echo "$RELEASES_RESPONSE" | sed '$d')
+
+        if [ "$RELEASES_HTTP_CODE" != "200" ]; then
+            echo "⚠️ WARNING: GitHub API returned HTTP $RELEASES_HTTP_CODE for $GITHUB_REPO"
+            continue
+        fi
+
+        LATEST_DEB_URLS=$(echo "$RELEASES_BODY" | grep "browser_download_url" | grep ".deb" | cut -d '"' -f 4)
 
         if [ -n "$LATEST_DEB_URLS" ]; then
             for URL in $LATEST_DEB_URLS; do
@@ -75,8 +92,11 @@ fetch_packages() {
 
                 if [ ! -f "$PACKAGE_DIR/pool/main/$FILE_NAME" ]; then
                     echo "⬇️ Downloading $URL..."
-                    wget --verbose -P "$PACKAGE_DIR/pool/main" "$URL"
-                    echo "✅ Download complete."
+                    if wget --verbose -P "$PACKAGE_DIR/pool/main" "$URL"; then
+                        echo "✅ Download complete: $FILE_NAME"
+                    else
+                        echo "❌ ERROR: Failed to download $FILE_NAME"
+                    fi
                 else
                     echo "⚠️ File $FILE_NAME already exists, skipping download."
                 fi
@@ -87,6 +107,7 @@ fetch_packages() {
     done < "$REPOS_FILE"
 
     rm -f "$REPOS_FILE"
+    return 0
 }
 
 # 📝 **Generate `override` file**
@@ -146,13 +167,28 @@ EOF
 
             {
                 echo "MD5Sum:"
-                find "$PACKAGE_DIR/dists/$DIST" -type f ! -name "Release" -print0 | xargs -0 md5sum | awk '{print $1, length($2), substr($2, index($2, "dists/"))}'
+                find "$PACKAGE_DIR/dists/$DIST" -type f ! -name "Release" ! -name "InRelease" ! -name "Release.gpg" | while read FILE; do
+                    HASH=$(md5sum "$FILE" | awk '{print $1}')
+                    SIZE=$(stat -c%s "$FILE" 2>/dev/null || stat -f%z "$FILE" 2>/dev/null)
+                    RELPATH=$(echo "$FILE" | sed "s|$PACKAGE_DIR/dists/$DIST/||")
+                    echo " $HASH $SIZE $RELPATH"
+                done
 
                 echo "SHA1:"
-                find "$PACKAGE_DIR/dists/$DIST" -type f ! -name "Release" -print0 | xargs -0 sha1sum | awk '{print $1, length($2), substr($2, index($2, "dists/"))}'
+                find "$PACKAGE_DIR/dists/$DIST" -type f ! -name "Release" ! -name "InRelease" ! -name "Release.gpg" | while read FILE; do
+                    HASH=$(sha1sum "$FILE" | awk '{print $1}')
+                    SIZE=$(stat -c%s "$FILE" 2>/dev/null || stat -f%z "$FILE" 2>/dev/null)
+                    RELPATH=$(echo "$FILE" | sed "s|$PACKAGE_DIR/dists/$DIST/||")
+                    echo " $HASH $SIZE $RELPATH"
+                done
 
                 echo "SHA256:"
-                find "$PACKAGE_DIR/dists/$DIST" -type f ! -name "Release" -print0 | xargs -0 sha256sum | awk '{print $1, length($2), substr($2, index($2, "dists/"))}'
+                find "$PACKAGE_DIR/dists/$DIST" -type f ! -name "Release" ! -name "InRelease" ! -name "Release.gpg" | while read FILE; do
+                    HASH=$(sha256sum "$FILE" | awk '{print $1}')
+                    SIZE=$(stat -c%s "$FILE" 2>/dev/null || stat -f%z "$FILE" 2>/dev/null)
+                    RELPATH=$(echo "$FILE" | sed "s|$PACKAGE_DIR/dists/$DIST/||")
+                    echo " $HASH $SIZE $RELPATH"
+                done
             } >> "$RELEASE_FILE"
 
             echo "✅ Hashes added to Release file."
@@ -180,9 +216,13 @@ generate_metadata
 while true; do
     echo "⏳ Waiting $SYNC_INTERVAL seconds before next sync..."
     sleep "$SYNC_INTERVAL"
-    fetch_packages
-    generate_override
-    generate_metadata
+    if fetch_packages; then
+        generate_override
+        generate_metadata
+        echo "✅ Sync completed successfully."
+    else
+        echo "⚠️ Sync failed, will retry in $SYNC_INTERVAL seconds."
+    fi
 done &
 
 # 🚀 **Start Nginx**

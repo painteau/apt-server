@@ -21,16 +21,40 @@ git clone https://github.com/YOUR_GITHUB_USERNAME/apt-server.git
 cd apt-server
 ```
 
-### 3️⃣ Build the Docker Image
+### 3️⃣ Configure GPG Signing (Required)
+The repository must be signed with a GPG key. Generate one if you don't have it:
+```sh
+gpg --full-generate-key
+```
+
+Export your GPG private key and ID:
+```sh
+# Get your GPG Key ID
+gpg --list-secret-keys --keyid-format LONG
+
+# Export the private key (replace KEY_ID with your actual key ID)
+gpg --export-secret-keys -a KEY_ID | sed ':a;N;$!ba;s/\n/\\n/g' > gpg_key.txt
+```
+
+### 4️⃣ Build the Docker Image
 ```sh
 docker build -t YOUR_USERNAME/apt-server .
 ```
 
-### 4️⃣ Run the APT Server
+### 5️⃣ Run the APT Server
 ```sh
-docker run —name apt-server -p 3094:80 -d —label com.centurylinklabs.watchtower.enable=true YOUR_USERNAME/apt-server
+docker run --name apt-server \
+  -p 3094:80 \
+  -e GPG_PRIVATE_KEY="$(cat gpg_key.txt)" \
+  -e GPG_KEY_ID="YOUR_KEY_ID" \
+  -d \
+  --label com.centurylinklabs.watchtower.enable=true \
+  YOUR_USERNAME/apt-server
 ```
-✅ The APT repository will be available at:  
+
+⚠️ **Important**: Replace `YOUR_KEY_ID` with your actual GPG key ID.
+
+✅ The APT repository will be available at:
 ```
 http://localhost:3094/packages/
 ```
@@ -67,18 +91,35 @@ docker restart apt-server
 
 ## 🖥️ Using the APT Repository
 
-### 1️⃣ Add the APT Source
-On a Debian/Ubuntu system, add the repository:
+### 1️⃣ Install the GPG Public Key (Recommended)
+On your APT server, export the public key:
 ```sh
-echo “deb [trusted=yes] http://localhost:3094/ ./“ | sudo tee /etc/apt/sources.list.d/custom.list
+gpg --export -a YOUR_KEY_ID > public_key.asc
 ```
 
-### 2️⃣ Update APT
+On client machines, import it:
+```sh
+curl http://localhost:3094/public_key.asc | sudo apt-key add -
+# OR for newer Ubuntu/Debian versions:
+curl http://localhost:3094/public_key.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/custom-repo.gpg
+```
+
+### 2️⃣ Add the APT Source
+On a Debian/Ubuntu system, add the repository:
+```sh
+# With GPG key installed (recommended):
+echo "deb http://localhost:3094/ ./" | sudo tee /etc/apt/sources.list.d/custom.list
+
+# Or if you skip GPG verification (not recommended):
+echo "deb [trusted=yes] http://localhost:3094/ ./" | sudo tee /etc/apt/sources.list.d/custom.list
+```
+
+### 3️⃣ Update APT
 ```sh
 sudo apt update
 ```
 
-### 3️⃣ Install a Package
+### 4️⃣ Install a Package
 ```sh
 sudo apt install package-name
 ```
