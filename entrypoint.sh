@@ -441,6 +441,251 @@ EOF
     return 0
 }
 
+# 📊 **Generate health check status**
+generate_health_status() {
+    HEALTH_FILE="$PACKAGE_DIR/health.json"
+    STATUS_FILE="$PACKAGE_DIR/status.html"
+
+    # Count packages
+    PKG_COUNT=$(find "$PACKAGE_DIR/pool/main" -maxdepth 1 -type f -name "*.deb" 2>/dev/null | wc -l)
+    TOTAL_SIZE=$(du -sh "$PACKAGE_DIR/pool/main" 2>/dev/null | cut -f1 || echo "0")
+    LAST_SYNC=$(date -Ru)
+    UPTIME=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo "0")
+
+    # Generate JSON health check
+    cat > "$HEALTH_FILE" <<EOF
+{
+  "status": "healthy",
+  "timestamp": "$(date -Iseconds)",
+  "uptime_seconds": $UPTIME,
+  "distributions": "$(echo $DISTRIBUTIONS | tr ' ' ',')",
+  "architectures": "$(echo $ARCHITECTURES | tr ' ' ',')",
+  "packages": {
+    "count": $PKG_COUNT,
+    "total_size": "$TOTAL_SIZE"
+  },
+  "last_sync": "$LAST_SYNC",
+  "version": "2.0.0"
+}
+EOF
+
+    log "✅ Health status updated: $PKG_COUNT packages, $TOTAL_SIZE"
+}
+
+# 🌐 **Generate welcome page**
+generate_welcome_page() {
+    INDEX_FILE="$PACKAGE_DIR/index.html"
+
+    # Get server hostname
+    HOSTNAME=$(hostname 2>/dev/null || echo "apt-server")
+
+    cat > "$INDEX_FILE" <<'HTMLEOF'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gochu APT Repository</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); min-height: 100vh; padding: 20px; }
+        .container { max-width: 900px; margin: 0 auto; background: white; border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.3); overflow: hidden; }
+        .header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 40px; text-align: center; }
+        .header h1 { font-size: 2.5em; margin-bottom: 10px; }
+        .header p { font-size: 1.1em; opacity: 0.9; }
+        .content { padding: 40px; }
+        .section { margin-bottom: 30px; }
+        .section h2 { color: #667eea; margin-bottom: 15px; font-size: 1.8em; border-bottom: 2px solid #667eea; padding-bottom: 10px; }
+        .code-block { background: #f4f4f4; border-left: 4px solid #667eea; padding: 15px; border-radius: 4px; overflow-x: auto; font-family: 'Courier New', monospace; margin: 10px 0; }
+        .code-block code { color: #333; }
+        .info-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; margin: 20px 0; }
+        .info-card { background: #f8f9fa; padding: 20px; border-radius: 8px; text-align: center; border: 2px solid #e9ecef; }
+        .info-card .label { font-size: 0.9em; color: #666; margin-bottom: 5px; }
+        .info-card .value { font-size: 1.5em; font-weight: bold; color: #667eea; }
+        .badge { display: inline-block; padding: 5px 12px; background: #667eea; color: white; border-radius: 20px; font-size: 0.9em; margin: 5px; }
+        .footer { background: #f8f9fa; padding: 20px; text-align: center; color: #666; font-size: 0.9em; }
+        .btn { display: inline-block; padding: 12px 24px; background: #667eea; color: white; text-decoration: none; border-radius: 6px; margin: 10px 5px; transition: all 0.3s; }
+        .btn:hover { background: #764ba2; transform: translateY(-2px); box-shadow: 0 4px 12px rgba(0,0,0,0.2); }
+        .warning { background: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; border-radius: 4px; margin: 10px 0; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🚀 Gochu APT Repository</h1>
+            <p>Your Custom Debian/Ubuntu Package Server</p>
+        </div>
+
+        <div class="content">
+            <div class="section">
+                <h2>📦 Repository Information</h2>
+                <div class="info-grid" id="stats">
+                    <div class="info-card">
+                        <div class="label">Packages</div>
+                        <div class="value" id="pkg-count">Loading...</div>
+                    </div>
+                    <div class="info-card">
+                        <div class="label">Total Size</div>
+                        <div class="value" id="total-size">Loading...</div>
+                    </div>
+                    <div class="info-card">
+                        <div class="label">Distributions</div>
+                        <div class="value" id="dist-count">Loading...</div>
+                    </div>
+                    <div class="info-card">
+                        <div class="label">Status</div>
+                        <div class="value" id="status">✅ Healthy</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="section">
+                <h2>🐧 Supported Distributions</h2>
+                <div id="distributions">Loading...</div>
+            </div>
+
+            <div class="section">
+                <h2>🔧 Quick Setup</h2>
+                <p>Add this repository to your system in 3 easy steps:</p>
+
+                <h3 style="margin-top: 20px;">Step 1: Add GPG Key</h3>
+                <div class="code-block">
+                    <code>curl -fsSL http://YOUR_SERVER/gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/gochu-apt.gpg</code>
+                </div>
+
+                <h3 style="margin-top: 20px;">Step 2: Add Repository</h3>
+                <div class="code-block">
+                    <code>echo "deb [signed-by=/etc/apt/keyrings/gochu-apt.gpg] http://YOUR_SERVER/packages $(lsb_release -sc) main" | sudo tee /etc/apt/sources.list.d/gochu-apt.list</code>
+                </div>
+
+                <h3 style="margin-top: 20px;">Step 3: Update Package List</h3>
+                <div class="code-block">
+                    <code>sudo apt update</code>
+                </div>
+
+                <div class="warning">
+                    <strong>⚠️ Note:</strong> Replace <code>YOUR_SERVER</code> with your actual server address.
+                </div>
+            </div>
+
+            <div class="section">
+                <h2>📚 Available Packages</h2>
+                <p>Browse available packages:</p>
+                <div style="margin: 20px 0;">
+                    <a href="/packages/pool/main/" class="btn">📦 Browse Package Pool</a>
+                    <a href="/health.json" class="btn">📊 Health Check (JSON)</a>
+                </div>
+            </div>
+
+            <div class="section">
+                <h2>🔍 Manual Repository Configuration</h2>
+                <p>For Ubuntu/Debian systems, add the following to your <code>/etc/apt/sources.list</code>:</p>
+                <div class="code-block" id="sources-list">
+                    <code># Loading...</code>
+                </div>
+            </div>
+        </div>
+
+        <div class="footer">
+            <p>Powered by <strong>Gochu APT Server</strong> v2.0.0</p>
+            <p>Auto-synced every 5 minutes | Last updated: <span id="last-update">Just now</span></p>
+        </div>
+    </div>
+
+    <script>
+        // Fetch and display health data
+        fetch('/health.json')
+            .then(res => res.json())
+            .then(data => {
+                document.getElementById('pkg-count').textContent = data.packages.count;
+                document.getElementById('total-size').textContent = data.packages.total_size;
+
+                const dists = data.distributions.split(',');
+                document.getElementById('dist-count').textContent = dists.length;
+
+                // Display distributions as badges
+                const distHtml = dists.map(d => `<span class="badge">${d}</span>`).join('');
+                document.getElementById('distributions').innerHTML = distHtml;
+
+                // Generate sources.list entries
+                let sourcesList = '';
+                dists.forEach(dist => {
+                    sourcesList += `deb [signed-by=/etc/apt/keyrings/gochu-apt.gpg] http://${window.location.host}/packages ${dist} main\n`;
+                });
+                document.getElementById('sources-list').innerHTML = `<code>${sourcesList}</code>`;
+
+                // Update timestamp
+                const updateTime = new Date(data.timestamp);
+                document.getElementById('last-update').textContent = updateTime.toLocaleString();
+            })
+            .catch(err => {
+                console.error('Failed to load health data:', err);
+                document.getElementById('pkg-count').textContent = 'N/A';
+                document.getElementById('total-size').textContent = 'N/A';
+                document.getElementById('dist-count').textContent = 'N/A';
+                document.getElementById('distributions').innerHTML = '<span class="badge">Ubuntu</span><span class="badge">Debian</span>';
+            });
+    </script>
+</body>
+</html>
+HTMLEOF
+
+    log "✅ Welcome page generated at $INDEX_FILE"
+}
+
+# 🧹 **Cleanup old package versions**
+cleanup_old_packages() {
+    log "🧹 Starting package cleanup..."
+
+    # Retention policy: keep last N versions of each package
+    KEEP_VERSIONS=${KEEP_VERSIONS:-3}
+
+    if [ "$KEEP_VERSIONS" -lt 1 ]; then
+        log_warning "KEEP_VERSIONS must be >= 1, skipping cleanup"
+        return 0
+    fi
+
+    # Find all unique package names
+    PACKAGE_NAMES=$(find "$PACKAGE_DIR/pool/main" -maxdepth 1 -type f -name "*.deb" -exec dpkg-deb --show --showformat='${Package}\n' {} \; 2>/dev/null | sort -u)
+
+    REMOVED_COUNT=0
+    FREED_SPACE=0
+
+    for PKG_NAME in $PACKAGE_NAMES; do
+        # Find all versions of this package, sorted by modification time (newest first)
+        PKG_FILES=$(find "$PACKAGE_DIR/pool/main" -maxdepth 1 -type f -name "*.deb" -exec sh -c '
+            if dpkg-deb --show --showformat="${Package}\n" "$1" 2>/dev/null | grep -q "^'"$PKG_NAME"'$"; then
+                echo "$1"
+            fi
+        ' _ {} \; | xargs -r ls -t 2>/dev/null)
+
+        # Count versions
+        VERSION_COUNT=$(echo "$PKG_FILES" | grep -c . || echo "0")
+
+        if [ "$VERSION_COUNT" -gt "$KEEP_VERSIONS" ]; then
+            # Remove old versions (keep only the newest KEEP_VERSIONS)
+            echo "$PKG_FILES" | tail -n +$((KEEP_VERSIONS + 1)) | while IFS= read -r OLD_FILE; do
+                if [ -f "$OLD_FILE" ]; then
+                    FILE_SIZE=$(stat -c%s "$OLD_FILE" 2>/dev/null || stat -f%z "$OLD_FILE" 2>/dev/null || echo "0")
+                    log "🗑️  Removing old version: $(basename "$OLD_FILE") ($(numfmt --to=iec-i --suffix=B $FILE_SIZE 2>/dev/null || echo "${FILE_SIZE}B"))"
+                    rm -f "$OLD_FILE"
+                    REMOVED_COUNT=$((REMOVED_COUNT + 1))
+                    FREED_SPACE=$((FREED_SPACE + FILE_SIZE))
+                fi
+            done
+        fi
+    done
+
+    if [ "$REMOVED_COUNT" -gt 0 ]; then
+        FREED_HUMAN=$(numfmt --to=iec-i --suffix=B $FREED_SPACE 2>/dev/null || echo "${FREED_SPACE} bytes")
+        log "✅ Cleanup complete: removed $REMOVED_COUNT old packages, freed $FREED_HUMAN"
+    else
+        log "✅ Cleanup complete: no old packages to remove"
+    fi
+
+    return 0
+}
+
 # 🏁 **Start repository setup**
 log "🚀 Starting APT repository setup..."
 
@@ -468,6 +713,21 @@ if ! generate_metadata; then
     exit 1
 fi
 
+# Cleanup old packages
+if ! cleanup_old_packages; then
+    log_warning "Package cleanup failed"
+fi
+
+# Generate health status
+if ! generate_health_status; then
+    log_warning "Health status generation failed"
+fi
+
+# Generate welcome page
+if ! generate_welcome_page; then
+    log_warning "Welcome page generation failed"
+fi
+
 log "✅ Initial repository setup complete."
 
 # 🔄 **Start background sync**
@@ -480,6 +740,8 @@ log "🔄 Starting background sync loop..."
         log "🔄 Starting sync..."
         if fetch_packages; then
             if generate_override && generate_metadata; then
+                cleanup_old_packages
+                generate_health_status
                 log "✅ Sync completed successfully."
             else
                 log_error "Sync failed during metadata generation."
