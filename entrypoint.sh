@@ -8,41 +8,94 @@ OVERRIDE_FILE="$PACKAGE_DIR/override"
 SYNC_INTERVAL=300  # Sync every 5 minutes (300 seconds)
 UBUNTU_VERSIONS="bionic focal jammy noble"
 ARCHITECTURES="amd64 arm64"
+LOG_FILE="/var/log/apt-server.log"
+
+# 📝 **Logging function**
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+log_error() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ❌ ERROR: $1" | tee -a "$LOG_FILE" >&2
+}
+
+log_warning() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ⚠️  WARNING: $1" | tee -a "$LOG_FILE"
+}
+
+# 🧹 **Cleanup function**
+cleanup() {
+    log "Cleaning up temporary files..."
+    rm -f /root/gpg_key.asc "$REPOS_FILE"
+}
+
+trap cleanup EXIT INT TERM
 
 # 🔑 **Check GPG Key**
 if [ -z "$GPG_PRIVATE_KEY" ] || [ -z "$GPG_KEY_ID" ]; then
-    echo "❌ ERROR: GPG_PRIVATE_KEY or GPG_KEY_ID is missing! Exiting..."
+    log_error "GPG_PRIVATE_KEY or GPG_KEY_ID is missing! Exiting..."
     exit 1
 fi
 
 # 🔑 **Import GPG Key**
-echo "🔑 Importing GPG key..."
-echo "$GPG_PRIVATE_KEY" | sed 's/\\n/\n/g' > /root/gpg_key.asc
-gpg --batch --import /root/gpg_key.asc
-rm -f /root/gpg_key.asc
+log "🔑 Importing GPG key..."
+
+# Handle both formats: literal \n and actual newlines
+GPG_KEY_FILE="/root/gpg_key.asc"
+if echo "$GPG_PRIVATE_KEY" | grep -q '\\n'; then
+    # Contains literal \n, need to convert
+    echo "$GPG_PRIVATE_KEY" | sed 's/\\n/\n/g' > "$GPG_KEY_FILE"
+else
+    # Already has proper newlines
+    printf "%s\n" "$GPG_PRIVATE_KEY" > "$GPG_KEY_FILE"
+fi
+
+if ! gpg --batch --import "$GPG_KEY_FILE" 2>&1 | tee -a "$LOG_FILE"; then
+    log_error "GPG key import failed!"
+    rm -f "$GPG_KEY_FILE"
+    exit 1
+fi
+rm -f "$GPG_KEY_FILE"
 
 if ! gpg --list-keys "$GPG_KEY_ID" >/dev/null 2>&1; then
-    echo "❌ ERROR: GPG key import failed! Exiting..."
+    log_error "GPG key $GPG_KEY_ID not found after import!"
     exit 1
 fi
 
-echo "✅ GPG key successfully imported."
+log "✅ GPG key successfully imported."
 
 # 🏗️ **Create repository structure**
 create_repo_structure() {
-    echo "📁 Creating repository structure..."
+    log "📁 Creating repository structure..."
     for DIST in $UBUNTU_VERSIONS; do
         for ARCH in $ARCHITECTURES; do
-            mkdir -p "$PACKAGE_DIR/dists/$DIST/main/binary-$ARCH"
+            if ! mkdir -p "$PACKAGE_DIR/dists/$DIST/main/binary-$ARCH"; then
+                log_error "Failed to create directory for $DIST/$ARCH"
+                return 1
+            fi
         done
     done
-    mkdir -p "$PACKAGE_DIR/pool/main"
-    echo "✅ Repository structure created successfully."
+
+    if ! mkdir -p "$PACKAGE_DIR/pool/main"; then
+        log_error "Failed to create pool directory"
+        return 1
+    fi
+
+    log "✅ Repository structure created successfully."
+    return 0
 }
 
 # 🔄 **Fetch latest packages from GitHub**
 fetch_packages() {
-    echo "📥 Fetching repos.txt from $GITHUB_REPO_LIST..."
+    log "📥 Fetching repos.txt from $GITHUB_REPO_LIST..."
+
+    # Check if jq is available
+    if ! command -v jq >/dev/null 2>&1; then
+        log_warning "jq not found, falling back to grep/sed parsing"
+        USE_JQ=false
+    else
+        USE_JQ=true
+    fi
 
     # Fetch repos.txt with error handling
     RESPONSE=$(curl -s -w "\n%{http_code}" "https://api.github.com/repos/$GITHUB_REPO_LIST/contents/repos.txt")
@@ -50,29 +103,43 @@ fetch_packages() {
     BODY=$(echo "$RESPONSE" | sed '$d')
 
     if [ "$HTTP_CODE" != "200" ]; then
-        echo "❌ ERROR: GitHub API returned HTTP $HTTP_CODE"
-        echo "⚠️ Skipping sync, will retry in $SYNC_INTERVAL seconds..."
+        log_error "GitHub API returned HTTP $HTTP_CODE for repos.txt"
+        log_warning "Skipping sync, will retry in $SYNC_INTERVAL seconds..."
         return 1
     fi
 
-    LATEST_REPOS_URL=$(echo "$BODY" | grep "download_url" | cut -d '"' -f 4)
-
-    if [ -n "$LATEST_REPOS_URL" ]; then
-        if ! wget -q -O "$REPOS_FILE" "$LATEST_REPOS_URL"; then
-            echo "❌ ERROR: Failed to download repos.txt from $LATEST_REPOS_URL"
-            return 1
-        fi
-        echo "✅ repos.txt downloaded."
+    # Parse download URL using jq if available, fallback to grep
+    if [ "$USE_JQ" = true ]; then
+        LATEST_REPOS_URL=$(echo "$BODY" | jq -r '.download_url // empty')
     else
-        echo "❌ ERROR: Failed to parse repos.txt download URL."
+        LATEST_REPOS_URL=$(echo "$BODY" | grep -o '"download_url":"[^"]*"' | head -1 | cut -d'"' -f4)
+    fi
+
+    if [ -z "$LATEST_REPOS_URL" ]; then
+        log_error "Failed to parse repos.txt download URL"
         return 1
     fi
 
+    if ! wget -q -O "$REPOS_FILE" "$LATEST_REPOS_URL"; then
+        log_error "Failed to download repos.txt from $LATEST_REPOS_URL"
+        return 1
+    fi
+    log "✅ repos.txt downloaded."
+
+    # Validate repos.txt exists and is readable
+    if [ ! -f "$REPOS_FILE" ] || [ ! -r "$REPOS_FILE" ]; then
+        log_error "repos.txt is not readable"
+        return 1
+    fi
+
+    # Process each repository
     while IFS= read -r GITHUB_REPO || [ -n "$GITHUB_REPO" ]; do
         # Skip empty lines and comments
-        [ -z "$GITHUB_REPO" ] || [ "${GITHUB_REPO#\#}" != "$GITHUB_REPO" ] && continue
+        case "$GITHUB_REPO" in
+            ''|\#*) continue ;;
+        esac
 
-        echo "🔄 Processing repo: '$GITHUB_REPO'..."
+        log "🔄 Processing repo: '$GITHUB_REPO'..."
 
         # Fetch releases with error handling
         RELEASES_RESPONSE=$(curl -s -w "\n%{http_code}" "https://api.github.com/repos/$GITHUB_REPO/releases")
@@ -80,30 +147,40 @@ fetch_packages() {
         RELEASES_BODY=$(echo "$RELEASES_RESPONSE" | sed '$d')
 
         if [ "$RELEASES_HTTP_CODE" != "200" ]; then
-            echo "⚠️ WARNING: GitHub API returned HTTP $RELEASES_HTTP_CODE for $GITHUB_REPO"
+            log_warning "GitHub API returned HTTP $RELEASES_HTTP_CODE for $GITHUB_REPO"
             continue
         fi
 
-        LATEST_DEB_URLS=$(echo "$RELEASES_BODY" | grep "browser_download_url" | grep ".deb" | cut -d '"' -f 4)
-
-        if [ -n "$LATEST_DEB_URLS" ]; then
-            for URL in $LATEST_DEB_URLS; do
-                FILE_NAME=$(basename "$URL")
-
-                if [ ! -f "$PACKAGE_DIR/pool/main/$FILE_NAME" ]; then
-                    echo "⬇️ Downloading $URL..."
-                    if wget --verbose -P "$PACKAGE_DIR/pool/main" "$URL"; then
-                        echo "✅ Download complete: $FILE_NAME"
-                    else
-                        echo "❌ ERROR: Failed to download $FILE_NAME"
-                    fi
-                else
-                    echo "⚠️ File $FILE_NAME already exists, skipping download."
-                fi
-            done
+        # Parse .deb download URLs
+        if [ "$USE_JQ" = true ]; then
+            LATEST_DEB_URLS=$(echo "$RELEASES_BODY" | jq -r '.[].assets[]?.browser_download_url // empty | select(endswith(".deb"))')
         else
-            echo "⚠️ No .deb files found for $GITHUB_REPO."
+            LATEST_DEB_URLS=$(echo "$RELEASES_BODY" | grep -o '"browser_download_url":"[^"]*\.deb"' | cut -d'"' -f4)
         fi
+
+        if [ -z "$LATEST_DEB_URLS" ]; then
+            log_warning "No .deb files found for $GITHUB_REPO"
+            continue
+        fi
+
+        # Download each .deb file
+        echo "$LATEST_DEB_URLS" | while IFS= read -r URL; do
+            [ -z "$URL" ] && continue
+
+            FILE_NAME=$(basename "$URL")
+
+            if [ -f "$PACKAGE_DIR/pool/main/$FILE_NAME" ]; then
+                log "⚠️  File $FILE_NAME already exists, skipping download."
+                continue
+            fi
+
+            log "⬇️  Downloading $URL..."
+            if wget --no-verbose -P "$PACKAGE_DIR/pool/main" "$URL" 2>&1 | tee -a "$LOG_FILE"; then
+                log "✅ Download complete: $FILE_NAME"
+            else
+                log_error "Failed to download $FILE_NAME"
+            fi
+        done
     done < "$REPOS_FILE"
 
     rm -f "$REPOS_FILE"
@@ -112,43 +189,76 @@ fetch_packages() {
 
 # 📝 **Generate `override` file**
 generate_override() {
-    echo "🔄 Regenerating override file..."
-    > "$OVERRIDE_FILE"
+    log "🔄 Regenerating override file..."
 
-    find "$PACKAGE_DIR/pool/main" -maxdepth 1 -type f -name "*.deb" | while read DEB_FILE; do
-        PACKAGE_NAME=$(dpkg-deb --show --showformat='${Package}\n' "$DEB_FILE")
+    # Clear override file
+    : > "$OVERRIDE_FILE"
+
+    # Check if any .deb files exist
+    if ! find "$PACKAGE_DIR/pool/main" -maxdepth 1 -type f -name "*.deb" -print -quit | grep -q .; then
+        log_warning "No .deb files found in pool"
+        return 0
+    fi
+
+    find "$PACKAGE_DIR/pool/main" -maxdepth 1 -type f -name "*.deb" | while IFS= read -r DEB_FILE; do
+        if ! PACKAGE_NAME=$(dpkg-deb --show --showformat='${Package}\n' "$DEB_FILE" 2>/dev/null); then
+            log_warning "Failed to read package name from $DEB_FILE"
+            continue
+        fi
+
         SECTION="utils"
         PRIORITY="optional"
 
         echo "$PACKAGE_NAME $PRIORITY $SECTION" >> "$OVERRIDE_FILE"
-        echo "➕ Added override entry: $PACKAGE_NAME $PRIORITY $SECTION"
+        log "➕ Added override entry: $PACKAGE_NAME $PRIORITY $SECTION"
     done
+
+    return 0
 }
 
 # 📦 **Generate repository metadata**
 generate_metadata() {
-    echo "📝 Generating repository metadata..."
+    log "📝 Generating repository metadata..."
 
     for DIST in $UBUNTU_VERSIONS; do
+        DIST_DIR="$PACKAGE_DIR/dists/$DIST"
+
+        # Generate Packages files for each architecture
         for ARCH in $ARCHITECTURES; do
-            BIN_DIR="$PACKAGE_DIR/dists/$DIST/main/binary-$ARCH"
+            BIN_DIR="$DIST_DIR/main/binary-$ARCH"
 
-            mkdir -p "$BIN_DIR"
-
-            echo "📦 Generating Packages.gz for $DIST $ARCH..."
-            if [ "$(ls -A "$PACKAGE_DIR/pool/main"/*.deb 2>/dev/null)" ]; then
-                dpkg-scanpackages --multiversion "$PACKAGE_DIR/pool/main" "$OVERRIDE_FILE" | gzip -9c > "$BIN_DIR/Packages.gz"
-                dpkg-scanpackages --multiversion "$PACKAGE_DIR/pool/main" "$OVERRIDE_FILE" > "$BIN_DIR/Packages"
-            else
-                echo "⚠️ WARNING: No .deb files found, skipping package index."
-                > "$BIN_DIR/Packages.gz"
-                > "$BIN_DIR/Packages"
+            if ! mkdir -p "$BIN_DIR"; then
+                log_error "Failed to create directory $BIN_DIR"
+                continue
             fi
 
-            echo "📝 Generating Release file for $DIST..."
-            RELEASE_FILE="$PACKAGE_DIR/dists/$DIST/Release"
+            log "📦 Generating Packages for $DIST $ARCH..."
 
-            cat <<EOF > "$RELEASE_FILE"
+            # Check if any .deb files exist
+            if ! find "$PACKAGE_DIR/pool/main" -maxdepth 1 -type f -name "*.deb" -print -quit | grep -q .; then
+                log_warning "No .deb files found, creating empty package index"
+                : > "$BIN_DIR/Packages"
+                gzip -9c < "$BIN_DIR/Packages" > "$BIN_DIR/Packages.gz"
+                continue
+            fi
+
+            # Generate Packages file once, then compress
+            if ! dpkg-scanpackages --multiversion "$PACKAGE_DIR/pool/main" "$OVERRIDE_FILE" > "$BIN_DIR/Packages" 2>&1 | tee -a "$LOG_FILE"; then
+                log_error "Failed to generate Packages file for $DIST $ARCH"
+                continue
+            fi
+
+            # Compress the Packages file
+            if ! gzip -9c < "$BIN_DIR/Packages" > "$BIN_DIR/Packages.gz"; then
+                log_error "Failed to compress Packages file for $DIST $ARCH"
+            fi
+        done
+
+        # Generate Release file once per distribution (not per architecture)
+        log "📝 Generating Release file for $DIST..."
+        RELEASE_FILE="$DIST_DIR/Release"
+
+        cat <<EOF > "$RELEASE_FILE"
 Origin: Gochu APT Server
 Label: Gochu Repository
 Suite: stable
@@ -160,70 +270,112 @@ Description: Custom APT repository for Ubuntu
 Date: $(date -Ru)
 EOF
 
-            echo "✅ Release file created."
+        log "✅ Release file created."
 
-            # 📌 **Generate hashes**
-            echo "🔢 Adding hash sums to Release file..."
+        # 📌 **Generate hashes**
+        log "🔢 Adding hash sums to Release file..."
 
-            {
-                echo "MD5Sum:"
-                find "$PACKAGE_DIR/dists/$DIST" -type f ! -name "Release" ! -name "InRelease" ! -name "Release.gpg" | while read FILE; do
-                    HASH=$(md5sum "$FILE" | awk '{print $1}')
-                    SIZE=$(stat -c%s "$FILE" 2>/dev/null || stat -f%z "$FILE" 2>/dev/null)
-                    RELPATH=$(echo "$FILE" | sed "s|$PACKAGE_DIR/dists/$DIST/||")
-                    echo " $HASH $SIZE $RELPATH"
-                done
+        {
+            echo "MD5Sum:"
+            find "$DIST_DIR" -type f ! -name "Release" ! -name "InRelease" ! -name "Release.gpg" | while IFS= read -r FILE; do
+                HASH=$(md5sum "$FILE" | awk '{print $1}')
+                SIZE=$(stat -c%s "$FILE" 2>/dev/null || stat -f%z "$FILE" 2>/dev/null || echo "0")
+                RELPATH=$(echo "$FILE" | sed "s|$DIST_DIR/||")
+                printf " %s %s %s\n" "$HASH" "$SIZE" "$RELPATH"
+            done
 
-                echo "SHA1:"
-                find "$PACKAGE_DIR/dists/$DIST" -type f ! -name "Release" ! -name "InRelease" ! -name "Release.gpg" | while read FILE; do
-                    HASH=$(sha1sum "$FILE" | awk '{print $1}')
-                    SIZE=$(stat -c%s "$FILE" 2>/dev/null || stat -f%z "$FILE" 2>/dev/null)
-                    RELPATH=$(echo "$FILE" | sed "s|$PACKAGE_DIR/dists/$DIST/||")
-                    echo " $HASH $SIZE $RELPATH"
-                done
+            echo "SHA1:"
+            find "$DIST_DIR" -type f ! -name "Release" ! -name "InRelease" ! -name "Release.gpg" | while IFS= read -r FILE; do
+                HASH=$(sha1sum "$FILE" | awk '{print $1}')
+                SIZE=$(stat -c%s "$FILE" 2>/dev/null || stat -f%z "$FILE" 2>/dev/null || echo "0")
+                RELPATH=$(echo "$FILE" | sed "s|$DIST_DIR/||")
+                printf " %s %s %s\n" "$HASH" "$SIZE" "$RELPATH"
+            done
 
-                echo "SHA256:"
-                find "$PACKAGE_DIR/dists/$DIST" -type f ! -name "Release" ! -name "InRelease" ! -name "Release.gpg" | while read FILE; do
-                    HASH=$(sha256sum "$FILE" | awk '{print $1}')
-                    SIZE=$(stat -c%s "$FILE" 2>/dev/null || stat -f%z "$FILE" 2>/dev/null)
-                    RELPATH=$(echo "$FILE" | sed "s|$PACKAGE_DIR/dists/$DIST/||")
-                    echo " $HASH $SIZE $RELPATH"
-                done
-            } >> "$RELEASE_FILE"
+            echo "SHA256:"
+            find "$DIST_DIR" -type f ! -name "Release" ! -name "InRelease" ! -name "Release.gpg" | while IFS= read -r FILE; do
+                HASH=$(sha256sum "$FILE" | awk '{print $1}')
+                SIZE=$(stat -c%s "$FILE" 2>/dev/null || stat -f%z "$FILE" 2>/dev/null || echo "0")
+                RELPATH=$(echo "$FILE" | sed "s|$DIST_DIR/||")
+                printf " %s %s %s\n" "$HASH" "$SIZE" "$RELPATH"
+            done
+        } >> "$RELEASE_FILE"
 
-            echo "✅ Hashes added to Release file."
+        log "✅ Hashes added to Release file."
 
-            # 🔏 **Sign the Release file**
-            echo "🔏 Signing Release file..."
-            gpg --batch --yes --local-user "$GPG_KEY_ID" --clearsign -o "$PACKAGE_DIR/dists/$DIST/InRelease" "$RELEASE_FILE"
-            gpg --batch --yes --local-user "$GPG_KEY_ID" -abs -o "$PACKAGE_DIR/dists/$DIST/Release.gpg" "$RELEASE_FILE"
-            echo "✅ Release file signed."
-        done
+        # 🔏 **Sign the Release file**
+        log "🔏 Signing Release file for $DIST..."
+
+        if ! gpg --batch --yes --local-user "$GPG_KEY_ID" --clearsign -o "$DIST_DIR/InRelease" "$RELEASE_FILE" 2>&1 | tee -a "$LOG_FILE"; then
+            log_error "Failed to create InRelease file for $DIST"
+        else
+            log "✅ InRelease file created."
+        fi
+
+        if ! gpg --batch --yes --local-user "$GPG_KEY_ID" -abs -o "$DIST_DIR/Release.gpg" "$RELEASE_FILE" 2>&1 | tee -a "$LOG_FILE"; then
+            log_error "Failed to create Release.gpg file for $DIST"
+        else
+            log "✅ Release.gpg file created."
+        fi
     done
 
-    echo "✅ Metadata generation complete."
+    log "✅ Metadata generation complete."
 
-    chown -R nginx:nginx "$PACKAGE_DIR"
+    # Fix permissions
+    if ! chown -R nginx:nginx "$PACKAGE_DIR" 2>&1 | tee -a "$LOG_FILE"; then
+        log_warning "Failed to change ownership of $PACKAGE_DIR"
+    fi
+
+    return 0
 }
 
 # 🏁 **Start repository setup**
-create_repo_structure
-fetch_packages
-generate_override
-generate_metadata
+log "🚀 Starting APT repository setup..."
+
+if ! create_repo_structure; then
+    log_error "Failed to create repository structure"
+    exit 1
+fi
+
+if ! fetch_packages; then
+    log_warning "Initial package fetch failed, continuing anyway..."
+fi
+
+if ! generate_override; then
+    log_error "Failed to generate override file"
+    exit 1
+fi
+
+if ! generate_metadata; then
+    log_error "Failed to generate metadata"
+    exit 1
+fi
+
+log "✅ Initial repository setup complete."
 
 # 🔄 **Start background sync**
-while true; do
-    echo "⏳ Waiting $SYNC_INTERVAL seconds before next sync..."
-    sleep "$SYNC_INTERVAL"
-    if fetch_packages; then
-        generate_override
-        generate_metadata
-        echo "✅ Sync completed successfully."
-    else
-        echo "⚠️ Sync failed, will retry in $SYNC_INTERVAL seconds."
-    fi
-done &
+log "🔄 Starting background sync loop..."
+(
+    while true; do
+        log "⏳ Waiting $SYNC_INTERVAL seconds before next sync..."
+        sleep "$SYNC_INTERVAL"
+
+        log "🔄 Starting sync..."
+        if fetch_packages; then
+            if generate_override && generate_metadata; then
+                log "✅ Sync completed successfully."
+            else
+                log_error "Sync failed during metadata generation."
+            fi
+        else
+            log_warning "Sync failed during package fetch, will retry in $SYNC_INTERVAL seconds."
+        fi
+    done
+) &
+
+SYNC_PID=$!
+log "Background sync started with PID $SYNC_PID"
 
 # 🚀 **Start Nginx**
+log "🚀 Starting Nginx..."
 exec "$@"
