@@ -6,7 +6,15 @@ GITHUB_REPO_LIST="painteau/apt-server"
 REPOS_FILE="$PACKAGE_DIR/repos.txt"
 OVERRIDE_FILE="$PACKAGE_DIR/override"
 SYNC_INTERVAL=300  # Sync every 5 minutes (300 seconds)
-UBUNTU_VERSIONS="bionic focal jammy noble"
+
+# 🐧 **Supported Distributions**
+# Ubuntu LTS + latest releases
+UBUNTU_VERSIONS="jammy noble oracular plucky"  # 22.04, 24.04, 24.10, 25.04
+# Debian stable + testing
+DEBIAN_VERSIONS="bullseye bookworm trixie sid"  # 11, 12, 13-testing, unstable
+# Combine all distributions
+DISTRIBUTIONS="$UBUNTU_VERSIONS $DEBIAN_VERSIONS"
+
 ARCHITECTURES="amd64 arm64"
 LOG_FILE="/var/log/apt-server.log"
 
@@ -67,7 +75,7 @@ log "✅ GPG key successfully imported."
 # 🏗️ **Create repository structure**
 create_repo_structure() {
     log "📁 Creating repository structure..."
-    for DIST in $UBUNTU_VERSIONS; do
+    for DIST in $DISTRIBUTIONS; do
         for ARCH in $ARCHITECTURES; do
             if ! mkdir -p "$PACKAGE_DIR/dists/$DIST/main/binary-$ARCH"; then
                 log_error "Failed to create directory for $DIST/$ARCH"
@@ -220,7 +228,7 @@ generate_override() {
 generate_metadata() {
     log "📝 Generating repository metadata..."
 
-    for DIST in $UBUNTU_VERSIONS; do
+    for DIST in $DISTRIBUTIONS; do
         DIST_DIR="$PACKAGE_DIR/dists/$DIST"
 
         # Generate Packages files for each architecture
