@@ -7,16 +7,10 @@ REPOS_FILE="$PACKAGE_DIR/repos.txt"
 OVERRIDE_FILE="$PACKAGE_DIR/override"
 SYNC_INTERVAL=300  # Sync every 5 minutes (300 seconds)
 
-# 🐧 **Supported Distributions**
-# Ubuntu LTS + latest releases
-UBUNTU_VERSIONS="jammy noble oracular plucky"  # 22.04, 24.04, 24.10, 25.04
-# Debian stable + testing
-DEBIAN_VERSIONS="bullseye bookworm trixie sid"  # 11, 12, 13-testing, unstable
-# Combine all distributions
-DISTRIBUTIONS="$UBUNTU_VERSIONS $DEBIAN_VERSIONS"
-
 ARCHITECTURES="amd64 arm64"
 LOG_FILE="/var/log/apt-server.log"
+DISTRO_CACHE_FILE="/tmp/apt-server-distros.cache"
+DISTRO_CACHE_DURATION=86400  # 24 hours in seconds
 
 # 📝 **Logging function**
 log() {
@@ -38,6 +32,116 @@ cleanup() {
 }
 
 trap cleanup EXIT INT TERM
+
+# 🌐 **Fetch latest distribution versions from the web**
+fetch_distributions() {
+    log "🌐 Fetching latest distribution versions..."
+
+    # Check cache validity
+    if [ -f "$DISTRO_CACHE_FILE" ]; then
+        CACHE_AGE=$(($(date +%s) - $(stat -c%Y "$DISTRO_CACHE_FILE" 2>/dev/null || stat -f%m "$DISTRO_CACHE_FILE" 2>/dev/null || echo 0)))
+        if [ "$CACHE_AGE" -lt "$DISTRO_CACHE_DURATION" ]; then
+            log "📦 Using cached distributions (age: ${CACHE_AGE}s)"
+            . "$DISTRO_CACHE_FILE"
+            return 0
+        fi
+    fi
+
+    # Fallback distributions (used if fetching fails)
+    FALLBACK_UBUNTU="jammy noble oracular plucky"
+    FALLBACK_DEBIAN="bullseye bookworm trixie sid"
+
+    UBUNTU_VERSIONS=""
+    DEBIAN_VERSIONS=""
+
+    # Try distro-info commands first (most reliable)
+    if command -v distro-info >/dev/null 2>&1; then
+        log "📋 Using distro-info to fetch versions..."
+
+        # Fetch Ubuntu: supported + devel releases
+        if UBUNTU_SUPPORTED=$(distro-info --supported 2>/dev/null | grep -E "^[a-z]+$"); then
+            if UBUNTU_DEVEL=$(distro-info --devel 2>/dev/null | grep -E "^[a-z]+$"); then
+                UBUNTU_VERSIONS="$UBUNTU_SUPPORTED $UBUNTU_DEVEL"
+            else
+                UBUNTU_VERSIONS="$UBUNTU_SUPPORTED"
+            fi
+            log "✅ Ubuntu versions fetched: $UBUNTU_VERSIONS"
+        fi
+
+        # Fetch Debian: stable + testing + unstable
+        if DEBIAN_STABLE=$(distro-info --codename --stable -d 2>/dev/null | grep -E "^[a-z]+$"); then
+            DEBIAN_TESTING=$(distro-info --codename --testing -d 2>/dev/null | grep -E "^[a-z]+$" || echo "")
+            DEBIAN_VERSIONS="$DEBIAN_STABLE $DEBIAN_TESTING sid"
+            log "✅ Debian versions fetched: $DEBIAN_VERSIONS"
+        fi
+    fi
+
+    # Fallback: Try parsing from Ubuntu releases page
+    if [ -z "$UBUNTU_VERSIONS" ]; then
+        log "⚠️  distro-info failed for Ubuntu, trying web fetch..."
+
+        # Fetch from Ubuntu releases API (launchpad)
+        if command -v curl >/dev/null 2>&1; then
+            UBUNTU_HTML=$(curl -s -m 10 "https://wiki.ubuntu.com/Releases" || echo "")
+            if [ -n "$UBUNTU_HTML" ]; then
+                # Extract supported codenames - look for common patterns
+                UBUNTU_VERSIONS=$(echo "$UBUNTU_HTML" | grep -o '\b[a-z]\{5,\}' | sort -u | grep -E '^(focal|jammy|noble|oracular|plucky|mantic|lunar)' | tail -n 4 | tr '\n' ' ')
+            fi
+        fi
+
+        if [ -z "$UBUNTU_VERSIONS" ]; then
+            log_warning "Failed to fetch Ubuntu versions, using fallback"
+            UBUNTU_VERSIONS="$FALLBACK_UBUNTU"
+        else
+            log "✅ Ubuntu versions fetched from web: $UBUNTU_VERSIONS"
+        fi
+    fi
+
+    # Fallback: Try parsing from Debian releases page
+    if [ -z "$DEBIAN_VERSIONS" ]; then
+        log "⚠️  distro-info failed for Debian, trying web fetch..."
+
+        if command -v curl >/dev/null 2>&1; then
+            # Fetch Debian releases
+            DEBIAN_HTML=$(curl -s -m 10 "https://www.debian.org/releases/" || echo "")
+            if [ -n "$DEBIAN_HTML" ]; then
+                # Try to extract stable and testing codenames
+                DEBIAN_STABLE=$(echo "$DEBIAN_HTML" | grep -o 'codenamed.*<em>[a-z]*</em>' | sed -n 's/.*<em>\([a-z]*\)<\/em>.*/\1/p' | head -1)
+                if [ -n "$DEBIAN_STABLE" ]; then
+                    # Include stable, testing, and sid (always available)
+                    DEBIAN_VERSIONS="$DEBIAN_STABLE trixie sid"
+                fi
+            fi
+        fi
+
+        if [ -z "$DEBIAN_VERSIONS" ]; then
+            log_warning "Failed to fetch Debian versions, using fallback"
+            DEBIAN_VERSIONS="$FALLBACK_DEBIAN"
+        else
+            log "✅ Debian versions fetched from web: $DEBIAN_VERSIONS"
+        fi
+    fi
+
+    # Combine distributions
+    DISTRIBUTIONS="$UBUNTU_VERSIONS $DEBIAN_VERSIONS"
+
+    # Remove duplicates and clean up
+    DISTRIBUTIONS=$(echo "$DISTRIBUTIONS" | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ *$//')
+
+    log "📋 Final distributions: $DISTRIBUTIONS"
+
+    # Cache the results
+    cat > "$DISTRO_CACHE_FILE" <<EOF
+# Auto-generated distribution cache - $(date)
+UBUNTU_VERSIONS="$UBUNTU_VERSIONS"
+DEBIAN_VERSIONS="$DEBIAN_VERSIONS"
+DISTRIBUTIONS="$DISTRIBUTIONS"
+EOF
+
+    log "💾 Distributions cached to $DISTRO_CACHE_FILE"
+
+    return 0
+}
 
 # 🔑 **Check GPG Key**
 if [ -z "$GPG_PRIVATE_KEY" ] || [ -z "$GPG_KEY_ID" ]; then
@@ -339,6 +443,11 @@ EOF
 
 # 🏁 **Start repository setup**
 log "🚀 Starting APT repository setup..."
+
+# Fetch latest distribution versions
+if ! fetch_distributions; then
+    log_warning "Failed to fetch distributions, using fallback"
+fi
 
 if ! create_repo_structure; then
     log_error "Failed to create repository structure"
