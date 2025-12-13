@@ -2,12 +2,23 @@
 set -e
 
 PACKAGE_DIR="/usr/share/nginx/html/packages"
-GITHUB_REPO_LIST="painteau/apt-server"
+
+# Environment variables with default values
+GITHUB_REPO_LIST="${GITHUB_REPO_LIST:-painteau/apt-server}"
+BASE_REPO="${BASE_REPO:-painteau/portmapper}"
 REPOS_FILE="$PACKAGE_DIR/repos.txt"
 OVERRIDE_FILE="$PACKAGE_DIR/override"
-SYNC_INTERVAL=300  # Sync every 5 minutes (300 seconds)
-UBUNTU_VERSIONS="bionic focal jammy noble"
-ARCHITECTURES="amd64 arm64"
+SYNC_INTERVAL="${SYNC_INTERVAL:-300}"  # Sync every 5 minutes (300 seconds)
+UBUNTU_VERSIONS="${UBUNTU_VERSIONS:-bionic focal jammy noble}"
+ARCHITECTURES="${ARCHITECTURES:-amd64 arm64}"
+
+# APT Repository metadata
+APT_ORIGIN="${APT_ORIGIN:-Gochu APT Server}"
+APT_LABEL="${APT_LABEL:-Gochu Repository}"
+APT_SUITE="${APT_SUITE:-stable}"
+APT_VERSION="${APT_VERSION:-1.0}"
+APT_COMPONENTS="${APT_COMPONENTS:-main}"
+APT_DESCRIPTION="${APT_DESCRIPTION:-Custom APT repository for Ubuntu}"
 
 # 🔑 **Check GPG Key**
 if [ -z "$GPG_PRIVATE_KEY" ] || [ -z "$GPG_KEY_ID" ]; then
@@ -44,6 +55,12 @@ create_repo_structure() {
 fetch_packages() {
     echo "📥 Fetching repos.txt from $GITHUB_REPO_LIST..."
 
+    # Initialize repos.txt with BASE_REPO if it doesn't exist
+    if [ ! -f "$REPOS_FILE" ] && [ -n "$BASE_REPO" ]; then
+        echo "📝 Creating initial repos.txt with base repository: $BASE_REPO"
+        echo "$BASE_REPO" > "$REPOS_FILE"
+    fi
+
     # Fetch repos.txt with error handling
     RESPONSE=$(curl -s -w "\n%{http_code}" "https://api.github.com/repos/$GITHUB_REPO_LIST/contents/repos.txt")
     HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
@@ -58,13 +75,21 @@ fetch_packages() {
     LATEST_REPOS_URL=$(echo "$BODY" | grep "download_url" | cut -d '"' -f 4)
 
     if [ -n "$LATEST_REPOS_URL" ]; then
-        if ! wget -q -O "$REPOS_FILE" "$LATEST_REPOS_URL"; then
-            echo "❌ ERROR: Failed to download repos.txt from $LATEST_REPOS_URL"
-            return 1
+        TEMP_REPOS_FILE="$REPOS_FILE.tmp"
+        if wget -q -O "$TEMP_REPOS_FILE" "$LATEST_REPOS_URL"; then
+            mv "$TEMP_REPOS_FILE" "$REPOS_FILE"
+            echo "✅ repos.txt downloaded and updated."
+        else
+            echo "⚠️ WARNING: Failed to download repos.txt from $LATEST_REPOS_URL, using existing file."
+            rm -f "$TEMP_REPOS_FILE"
         fi
-        echo "✅ repos.txt downloaded."
     else
-        echo "❌ ERROR: Failed to parse repos.txt download URL."
+        echo "⚠️ WARNING: Failed to parse repos.txt download URL, using existing file."
+    fi
+
+    # Process repos from the repos.txt file
+    if [ ! -f "$REPOS_FILE" ]; then
+        echo "⚠️ WARNING: No repos.txt file found, skipping package fetch."
         return 1
     fi
 
@@ -106,7 +131,6 @@ fetch_packages() {
         fi
     done < "$REPOS_FILE"
 
-    rm -f "$REPOS_FILE"
     return 0
 }
 
@@ -149,14 +173,14 @@ generate_metadata() {
             RELEASE_FILE="$PACKAGE_DIR/dists/$DIST/Release"
 
             cat <<EOF > "$RELEASE_FILE"
-Origin: Gochu APT Server
-Label: Gochu Repository
-Suite: stable
-Version: 1.0
+Origin: $APT_ORIGIN
+Label: $APT_LABEL
+Suite: $APT_SUITE
+Version: $APT_VERSION
 Codename: $DIST
 Architectures: $ARCHITECTURES
-Components: main
-Description: Custom APT repository for Ubuntu
+Components: $APT_COMPONENTS
+Description: $APT_DESCRIPTION
 Date: $(date -Ru)
 EOF
 

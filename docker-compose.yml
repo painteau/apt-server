@@ -1,0 +1,49 @@
+version: '3.8'
+
+services:
+  apt-server:
+    image: ghcr.io/painteau/apt-server:latest
+    container_name: gochu-apt-server
+    restart: unless-stopped
+
+    ports:
+      - "8080:80"
+
+    environment:
+      # APT Repository Configuration
+      - APT_ORIGIN=${APT_ORIGIN:-Gochu APT Server}
+      - APT_LABEL=${APT_LABEL:-Gochu Repository}
+      - APT_SUITE=${APT_SUITE:-stable}
+      - APT_VERSION=${APT_VERSION:-1.0}
+      - APT_COMPONENTS=${APT_COMPONENTS:-main}
+      - APT_DESCRIPTION=${APT_DESCRIPTION:-Custom APT repository for Ubuntu}
+
+      # Ubuntu Versions and Architectures
+      - UBUNTU_VERSIONS=${UBUNTU_VERSIONS:-bionic focal jammy noble}
+      - ARCHITECTURES=${ARCHITECTURES:-amd64 arm64}
+
+      # GitHub Configuration
+      - GITHUB_REPO_LIST=${GITHUB_REPO_LIST:-painteau/apt-server}
+      - BASE_REPO=${BASE_REPO:-painteau/portmapper}
+
+      # Sync Configuration
+      - SYNC_INTERVAL=${SYNC_INTERVAL:-300}
+
+      # GPG Configuration (REQUIRED)
+      - GPG_PRIVATE_KEY=${GPG_PRIVATE_KEY}
+      - GPG_KEY_ID=${GPG_KEY_ID}
+
+    volumes:
+      # Persist packages directory to keep downloaded .deb files
+      - apt-packages:/usr/share/nginx/html/packages
+
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  apt-packages:
+    driver: local
